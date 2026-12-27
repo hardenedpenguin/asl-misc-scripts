@@ -19,13 +19,39 @@
 use strict;
 use warnings;
 
-sub effective_home {
-    if ($< == 0 && $ENV{SUDO_USER}) {
-        my @pw = getpwnam($ENV{SUDO_USER});
-        return $pw[7] if @pw;
+sub drop_to_sudo_user {
+    return unless defined $ENV{SUDO_USER} && $ENV{SUDO_USER} ne '' && $ENV{SUDO_USER} ne 'root';
+    return unless $< == 0 || $> == 0;
+
+    my $user = $ENV{SUDO_USER};
+    my @pw = getpwnam($user) or die "Error: Unable to resolve SUDO_USER '$user'\n";
+    my ($uid, $gid, $home) = @pw[2, 3, 7];
+
+    my %gids = ($gid => 1);
+    setgrent();
+    while (my @gr = getgrent()) {
+        $gids{$gr[2]} = 1 if grep { $_ eq $user } split(' ', $gr[3]);
     }
+    endgrent();
+
+    $) = join(' ', $gid, keys %gids);
+    $( = $gid;
+    $> = $uid;
+    $< = $uid;
+    unless ($< == $uid && $> == $uid) {
+        die "Error: Failed to switch to $user for Git configuration\n";
+    }
+
+    $ENV{HOME} = $home;
+    $ENV{USER} = $user;
+    $ENV{LOGNAME} = $user;
+}
+
+sub effective_home {
     return $ENV{HOME} || (getpwuid($<))[7];
 }
+
+drop_to_sudo_user();
 
 sub expand_tilde {
     my ($path) = @_;
@@ -168,7 +194,8 @@ unless (prompt_yes_no("\nApply these settings?", 1)) {
 print "\n--- Applying Configuration ---\n";
 
 # User settings
-system("git", "config", "--global", "user.name", $config{user_name}) == 0 or die "Failed to set user.name\n";
+system("git", "config", "--global", "user.name", $config{user_name}) == 0
+    or die "Failed to set user.name\nIf ~/.gitconfig is not writable, repair it with:\n  sudo chown \$USER:\$USER ~/.gitconfig\n";
 system("git", "config", "--global", "user.email", $config{user_email}) == 0 or die "Failed to set user.email\n";
 
 # Core settings

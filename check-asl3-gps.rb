@@ -119,8 +119,6 @@ comport = conf['comport'].to_s
 legacy_bridge = File.file?("/etc/systemd/system/#{LEGACY_BRIDGE_UNIT}") ||
                 File.executable?(LEGACY_BRIDGE_SCRIPT) ||
                 File.exist?(RPT_GPS_PTY)
-mobile = !gpsd_host.empty? || !comport.empty? || legacy_bridge
-
 if conf.empty?
   warn 'Could not parse gps.conf settings'
   warns += 1
@@ -158,7 +156,7 @@ if root
     issues += 1
   else
     gps_status, ok_cmd = asterisk_command("'gps show status'")
-    if !ok_cmd || gps_status.empty?
+    if !ok_cmd || gps_status.empty? || gps_status.match?(/no such command/i)
       fail "Could not run Asterisk GPS status#{gps_status.empty? ? '' : ": #{gps_status}"}"
       issues += 1
     else
@@ -179,40 +177,57 @@ else
   puts 'Asterisk gps show status: (skipped — requires root/sudo)'
 end
 
-if mobile
+local_gpsd_hosts = ['127.0.0.1', 'localhost', '::1']
+uses_gpsd = !gpsd_host.empty?
+uses_serial = gpsd_host.empty? && !comport.empty?
+local_gpsd = uses_gpsd && local_gpsd_hosts.include?(gpsd_host)
+
+if uses_gpsd || uses_serial || legacy_bridge
   puts
   puts 'Mobile / gpsd path:'
 
-  if service_active?('gpsd.service')
-    ok 'gpsd.service active'
-  else
-    fail 'gpsd.service not active'
-    issues += 1
+  if uses_serial
+    warn 'Serial comport path detected; native gpsd checks skipped'
+    puts "      Re-run mobile setup after upgrading to asl3-asterisk 3.11+: #{SETUP_CURL}"
+    warns += 1
   end
 
-  if gpsd_host.empty?
+  if uses_gpsd
+    if local_gpsd
+      if service_active?('gpsd.service')
+        ok 'gpsd.service active'
+      else
+        fail 'gpsd.service not active'
+        issues += 1
+      end
+      ok "gpsd_host=#{gpsd_host}"
+
+      if File.file?(ASTERISK_GPSD_DROPIN)
+        dropin = File.read(ASTERISK_GPSD_DROPIN)
+        if dropin.include?('gpsd.service')
+          ok 'Asterisk gpsd drop-in present'
+        else
+          warn "#{ASTERISK_GPSD_DROPIN} is present but does not reference gpsd.service"
+          warns += 1
+        end
+      else
+        warn "#{ASTERISK_GPSD_DROPIN} missing (Asterisk may start before gpsd)"
+        puts "      Re-run mobile setup: #{SETUP_CURL}"
+        warns += 1
+      end
+    else
+      ok "using remote gpsd at #{gpsd_host}"
+    end
+  elsif legacy_bridge
+    if service_active?('gpsd.service')
+      ok 'gpsd.service active'
+    else
+      fail 'gpsd.service not active'
+      issues += 1
+    end
     fail 'gpsd_host missing from gps.conf (required for native gpsd mobile mode)'
     puts "      Re-run mobile setup: #{SETUP_CURL}"
     issues += 1
-  elsif gpsd_host != '127.0.0.1' && gpsd_host != 'localhost'
-    warn "gpsd_host is #{gpsd_host} (setup defaults to 127.0.0.1)"
-    warns += 1
-  else
-    ok "gpsd_host=#{gpsd_host}"
-  end
-
-  if File.file?(ASTERISK_GPSD_DROPIN)
-    dropin = File.read(ASTERISK_GPSD_DROPIN)
-    if dropin.include?('gpsd.service')
-      ok 'Asterisk gpsd drop-in present'
-    else
-      warn "#{ASTERISK_GPSD_DROPIN} is present but does not reference gpsd.service"
-      warns += 1
-    end
-  else
-    warn "#{ASTERISK_GPSD_DROPIN} missing (Asterisk may start before gpsd)"
-    puts "      Re-run mobile setup: #{SETUP_CURL}"
-    warns += 1
   end
 
   if legacy_bridge || File.file?(LEGACY_GPS_BRIDGE_DROPIN)
@@ -221,7 +236,7 @@ if mobile
     warns += 1
   end
 
-  if File.executable?('/usr/bin/cgps') || File.executable?('/usr/bin/gpspipe')
+  if local_gpsd && (File.executable?('/usr/bin/cgps') || File.executable?('/usr/bin/gpspipe'))
     puts
     puts 'Quick gpsd check (gpspipe -w, one TPV sample):'
     system('timeout', '3', 'gpspipe', '-w', '-n', '5')

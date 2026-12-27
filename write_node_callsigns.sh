@@ -25,6 +25,8 @@ RPTSOUNDS="/usr/share/asterisk/sounds/en/rpt"
 LETTERS="/usr/share/asterisk/sounds/en/letters"
 NUMBERS="/usr/share/asterisk/sounds/en/digits"
 PREV_DB=""
+ASTDB_FILE=""
+SNAPSHOT=""
 JOBS="$(nproc 2>/dev/null || echo 4)"
 MAX_PREVIEW=10
 
@@ -284,7 +286,7 @@ latest_astdb_entries() {
         /^;/ || NF < 2 || $1 == "" { next }
         { node[$1] = $2 }
         END { for (n in node) print n "|" node[n] }
-    ' "$SRCDIR/astdb.txt"
+    ' "$ASTDB_FILE"
 }
 
 lookup_node_callsign() {
@@ -293,7 +295,7 @@ lookup_node_callsign() {
         /^;/ || NF < 2 { next }
         $1 == want { call = $2 }
         END { if (call != "") print call }
-    ' "$SRCDIR/astdb.txt"
+    ' "$ASTDB_FILE"
 }
 
 # Return 0 if sox should run for this node.
@@ -338,8 +340,15 @@ confirm_processing() {
         (( ++i >= MAX_PREVIEW )) && { log "  ...and more."; break; }
     done < "$CHANGES_FILE"
 
-    local response
-    read -r -p "Continue? [y/n]: " response
+    local response=""
+    if [[ -t 0 ]]; then
+        read -r -p "Continue? [y/n]: " response || true
+    elif { exec 3</dev/tty; } 2>/dev/null; then
+        read -r -p "Continue? [y/n]: " response <&3 || true
+        exec 3<&-
+    else
+        die "Confirmation requires a terminal. Re-run with -f to skip the prompt."
+    fi
     case "$response" in
         [yY]|[yY][eE][sS]) log "Starting processing..." ;;
         *) log "Aborting."; exit 0 ;;
@@ -363,9 +372,41 @@ run_parallel() {
     log "Processed $total nodes."
 }
 
+merge_processed_nodes_into_prev_db() {
+    local tmp node callsign
+    tmp="$(mktemp)"
+    declare -A merged=()
+
+    if [[ -f "$PREV_DB" ]]; then
+        while IFS='|' read -r node callsign _; do
+            [[ -n "$node" ]] || continue
+            [[ "$node" == \;* ]] && continue
+            merged["$node"]="$callsign"
+        done < "$PREV_DB"
+    fi
+
+    while IFS='|' read -r node callsign; do
+        [[ -n "$node" && -n "$callsign" ]] || continue
+        merged["$node"]="$callsign"
+    done < "$WORK_FILE"
+
+    for node in "${!merged[@]}"; do
+        printf '%s|%s\n' "$node" "${merged[$node]}"
+    done | sort > "$tmp"
+    mv "$tmp" "$PREV_DB"
+}
+
 update_previous_db() {
     ensure_directory_exists "$(dirname "$PREV_DB")"
-    cp "$SRCDIR/astdb.txt" "$PREV_DB"
+    if [[ -n "$SINGLE_NODE" ]]; then
+        # Keep a baseline for existing prompts when history is missing.
+        if [[ ! -f "$PREV_DB" ]]; then
+            cp "$SNAPSHOT" "$PREV_DB"
+        fi
+        merge_processed_nodes_into_prev_db
+    else
+        cp "$SNAPSHOT" "$PREV_DB"
+    fi
     vlog "Updated previous DB: $PREV_DB"
 }
 
@@ -411,12 +452,22 @@ ensure_directory_exists "$DESTDIR"
 command -v sox >/dev/null 2>&1 || die "sox is required but not installed"
 
 build_audio_cache
-load_previous_database
 
 WORK_FILE="$(mktemp)"
 CHANGES_FILE="$(mktemp)"
-cleanup() { rm -f "$WORK_FILE" "$CHANGES_FILE"; }
+SNAPSHOT="$(mktemp)"
+HISTORY_LOCK="${PREV_DB}.lock"
+cleanup() {
+    flock -u 9 2>/dev/null || true
+    rm -f "$WORK_FILE" "$CHANGES_FILE" "$SNAPSHOT"
+}
 trap cleanup EXIT
+ensure_directory_exists "$(dirname "$PREV_DB")"
+exec 9>"$HISTORY_LOCK"
+flock 9
+load_previous_database
+cp "$SRCDIR/astdb.txt" "$SNAPSHOT"
+ASTDB_FILE="$SNAPSHOT"
 
 node_count=0
 
@@ -443,8 +494,8 @@ else
             continue
         fi
 
-        # Incremental: only new or changed callsigns.
-        if [[ -n "$old" && "$old" == "$callsign" ]]; then
+        # Incremental: only new or changed callsigns, unless -r.
+        if (( ! FORCE_REBUILD )) && [[ -n "$old" && "$old" == "$callsign" ]]; then
             continue
         fi
         if needs_rebuild "$node" "$callsign"; then

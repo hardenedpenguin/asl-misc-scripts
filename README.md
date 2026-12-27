@@ -18,7 +18,6 @@ Run directly from GitHub with curl. Copy the line for the script you need.
 | `setup-asl3-gps.rb` | yes | yes | no | Interactive APRS setup (native gpsd for mobile) |
 | `check-asl3-gps.rb` | yes | yes | no | Read-only APRS/GPS diagnostic |
 | `setup-asl3-tlb.rb` | yes | yes | **yes** | TheLinkBox / chan_tlb |
-| `setup-44connect-forward.rb` | yes | yes | **yes** | 44Net firewalld forwards |
 | `setup_ssh_key.pl` | no | — | no | Run as your user, not root |
 | `setup_gitconfig.pl` | no | — | no | Run as your user |
 | `configure_ssh.pl` | no | — | no | Run as your user |
@@ -36,7 +35,7 @@ Run directly from GitHub with curl. Copy the line for the script you need.
 curl -sSL https://raw.githubusercontent.com/hardenedpenguin/asl-misc-scripts/refs/heads/main/asl-debian-setup.sh | sudo sh
 ```
 
-Configures the AllStarLink repository on Debian 12/13, then optionally installs ASL3 or an appliance package (VM, PC, or Raspberry Pi).
+Configures the AllStarLink repository on Debian 12/13 (amd64 or arm64), then optionally installs ASL3, ASL3 plus `asl-web-ui` (Trixie only), or an appliance package (VM, PC, Raspberry Pi, or Arduino UNO Q on Trixie). With no controlling terminal the repo is still added and the script prints the matching `apt install` command.
 
 ### setup-asl3-gps.rb
 
@@ -65,6 +64,7 @@ Both modes support **radioless** nodes (hubs, links, GPS-only trackers): skip RF
 
 **Mobile only:**
 
+- Requires `asl3-asterisk` 3.11.0 or newer (`app_gps` native `gpsd_host` support)
 - Installs `gpsd` and `gpsd-clients` if missing
 - `/etc/default/gpsd` — USB device (default `/dev/ttyACM0`)
 - `gps.conf` uses native `gpsd_host = 127.0.0.1` / `gpsd_port = 2947` (no `comport` / NMEA PTY bridge)
@@ -104,7 +104,7 @@ Mobile: `cgps -s`. Map: `https://aprs.fi/#!call=YOURCALL-SSID`
 curl -sSL https://raw.githubusercontent.com/hardenedpenguin/asl-misc-scripts/refs/heads/main/check-asl3-gps.rb | sudo ruby
 ```
 
-Read-only diagnostic for APRS/GPS on an ASL3 node: `gps.conf`, `app_gps` module state, `gps show status`, and (when configured) native gpsd settings. Warns if legacy `/dev/rptgps` bridge pieces remain. Requires **root** (`sudo ruby`) to query the Asterisk CLI. Exits non-zero if critical issues are found. Safe to run anytime; does not change configuration.
+Read-only diagnostic for APRS/GPS on an ASL3 node: `gps.conf`, `app_gps` module state, `gps show status`, and GPS source checks for native gpsd, remote gpsd, or legacy serial `comport`. Warns if legacy `/dev/rptgps` bridge pieces remain. Requires **root** (`sudo ruby`) to query the Asterisk CLI. Exits non-zero if critical issues are found. Safe to run anytime; does not change configuration.
 
 ### setup-asl3-tlb.rb
 
@@ -140,41 +140,6 @@ curl -sSL https://raw.githubusercontent.com/hardenedpenguin/asl-misc-scripts/ref
 
 ```text
 asterisk -rx 'rpt connect YOURNODE 1001'
-```
-
-### setup-44connect-forward.rb
-
-> **Experimental and untested.** New script; firewalld forwarding has not been validated end-to-end on a 44Net Connect node yet. Review rules before applying on production hardware.
-
-```sh
-curl -sSL https://raw.githubusercontent.com/hardenedpenguin/asl-misc-scripts/refs/heads/main/setup-44connect-forward.rb | sudo ruby
-```
-
-Interactive **firewalld** port-forward setup for [44Net Connect](https://44net.cloud/) (WireGuard/AMPR) on **Debian 12 or 13** (ASL3 / appliance). Forwards traffic arriving on your **44.x.x.x** address and port to an internal LAN host — for example exposing an AllStar node, web UI, or other service to the AMPR network.
-
-**What the script does:**
-
-- Stores forwards in `/etc/44connect-forwards.json`
-- Adds **firewalld** `forward-port` rules on the WireGuard interface zone (masquerade + `net.ipv4.ip_forward`)
-- Assigns the WireGuard interface to the `allstarlink` firewalld zone if unassigned (ASL3 default; falls back to the system default zone)
-- Saves a copy of this script to `/usr/local/sbin/` when run via curl (for WireGuard PostDown hooks)
-- Installs `/usr/local/sbin/44connect-forward-apply` for WireGuard `PostUp` hooks
-
-**Requirements:** Debian Bookworm (12) or Trixie (13), `firewalld` running, WireGuard up with a 44net address. Ensure your LAN router sends `44.0.0.0/9` and `44.128.0.0/10` toward this host.
-
-**Non-interactive example:**
-
-```sh
-FWD_ACTION=add FWD_WG_IF=44net-pop FWD_LAN_IF=eth0 FWD_44_IP=44.33.1.32 \
-FWD_EXT_PORT=44966 FWD_INT_IP=192.168.1.50 FWD_INT_PORT=44966 FWD_PROTO=udp \
-curl -sSL https://raw.githubusercontent.com/hardenedpenguin/asl-misc-scripts/refs/heads/main/setup-44connect-forward.rb | sudo ruby
-```
-
-**WireGuard persistence** (add to your 44Connect `[Interface]` section after saving the script to `/usr/local/sbin/`):
-
-```ini
-PostUp = /usr/local/sbin/44connect-forward-apply
-PostDown = /usr/bin/env ruby /usr/local/sbin/setup-44connect-forward.rb --flush-only
 ```
 
 ### setup_ssh_key.pl

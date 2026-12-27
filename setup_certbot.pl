@@ -309,30 +309,44 @@ sub setup_auto_renewal {
     
     my $method = prompt("Enter choice [1-2] (default: 1): ", "1");
     
+    my $ok;
     if ($method eq "1") {
-        setup_systemd_timer();
+        $ok = setup_systemd_timer();
     } else {
         setup_cron_job();
+        $ok = 1;
     }
-    
+
+    unless ($ok) {
+        print "\n${RED}Automatic renewal was not fully configured.${NC}\n";
+        return;
+    }
+
     print "\n${GREEN}✓ Automatic renewal configured!${NC}\n";
     print "${YELLOW}Certificates will be checked for renewal twice daily.${NC}\n";
 }
 
-sub certbot_renewal_timer_present {
-    my $timers = `systemctl list-timers --all 2>/dev/null` || '';
-    return 1 if $timers =~ /certbot\.timer|certbot-renewal\.timer|snap\.certbot\.renew\.timer/;
-    return 0;
+sub loaded_certbot_timer {
+    for my $unit (qw(certbot.timer certbot-renewal.timer snap.certbot.renew.timer)) {
+        my $state = `systemctl show -p LoadState --value $unit 2>/dev/null` // '';
+        chomp $state;
+        return $unit if $state eq 'loaded';
+    }
+    return;
 }
 
 # Set up systemd timer
 sub setup_systemd_timer {
     print "${BLUE}Setting up systemd timer...${NC}\n";
-    
-    if (certbot_renewal_timer_present()) {
-        print "${YELLOW}A certbot renewal timer is already present; skipping custom timer.${NC}\n";
-        system("systemctl", "list-timers", "--all", "certbot.timer", "certbot-renewal.timer", "snap.certbot.renew.timer");
-        return;
+
+    if (my $unit = loaded_certbot_timer()) {
+        print "${YELLOW}A certbot renewal timer is already present; ensuring it is enabled and running.${NC}\n";
+        unless (run_cmd("systemctl", "enable", "--now", $unit)) {
+            print "${RED}Error: Failed to start existing renewal timer $unit.${NC}\n";
+            return 0;
+        }
+        system("systemctl", "list-timers", "--all", $unit);
+        return 1;
     }
 
     my $service_file = "/etc/systemd/system/certbot-renewal.service";
@@ -367,11 +381,15 @@ WantedBy=timers.target
 EOF
     close $tmr;
     
-    run_cmd("systemctl", "daemon-reload");
-    run_cmd("systemctl", "enable", "certbot-renewal.timer");
-    run_cmd("systemctl", "start", "certbot-renewal.timer");
-    
+    unless (run_cmd("systemctl", "daemon-reload")
+            && run_cmd("systemctl", "enable", "certbot-renewal.timer")
+            && run_cmd("systemctl", "start", "certbot-renewal.timer")) {
+        print "${RED}Error: Failed to enable or start certbot-renewal.timer.${NC}\n";
+        return 0;
+    }
+
     print "${GREEN}✓ Systemd timer created and enabled${NC}\n";
+    return 1;
 }
 
 # Set up cron job

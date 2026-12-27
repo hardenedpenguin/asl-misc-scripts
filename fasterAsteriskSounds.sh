@@ -55,8 +55,18 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
-if [[ "$(id -u)" -ne 0 && "$DRY_RUN" != true ]]; then
-    echo "Must run as root to write to $DEST_DIR (or use --dry-run)." >&2
+dest_writable() {
+    if [[ -d "$DEST_DIR" ]]; then
+        [[ -w "$DEST_DIR" ]]
+    else
+        local parent
+        parent=$(dirname "$DEST_DIR")
+        [[ -d "$parent" && -w "$parent" ]]
+    fi
+}
+
+if [[ "$DRY_RUN" != true && "$(id -u)" -ne 0 ]] && ! dest_writable; then
+    echo "Must run as root or have write access to $DEST_DIR (or use --dry-run)." >&2
     exit 1
 fi
 
@@ -70,7 +80,9 @@ if [[ ! -d "$SOURCE_DIR" ]]; then
     exit 1
 fi
 
-mkdir -p "$DEST_DIR"
+if [[ "$DRY_RUN" != true ]]; then
+    mkdir -p "$DEST_DIR"
+fi
 
 ok=0
 fail=0
@@ -78,7 +90,13 @@ skip=0
 fallback=0
 
 sox_err=$(mktemp /tmp/faster-sounds-sox.XXXXXX)
-trap 'rm -f "$sox_err" ${temp_file:-}' EXIT
+cleanup_temps() {
+    rm -f -- "$sox_err"
+    [[ -n "${temp_file:-}" ]] && rm -f -- "$temp_file"
+    [[ -n "${dest_tmp:-}" ]] && rm -f -- "$dest_tmp"
+    return 0
+}
+trap cleanup_temps EXIT
 
 echo "Source:  $SOURCE_DIR"
 echo "Dest:    $DEST_DIR"
@@ -139,9 +157,12 @@ while IFS= read -r -d '' file; do
     fi
 
     if [[ "$processed" == true && -s "$temp_file" ]]; then
-        cp -f "$temp_file" "$dest"
-        chown "$OWNER" "$dest" 2>/dev/null || true
-        chmod 644 "$dest"
+        dest_tmp=$(mktemp "$dest_dir/.faster-sounds.XXXXXX")
+        cp -f "$temp_file" "$dest_tmp"
+        chown "$OWNER" "$dest_tmp" 2>/dev/null || true
+        chmod 644 "$dest_tmp"
+        mv -f "$dest_tmp" "$dest"
+        dest_tmp=""
         ok=$((ok + 1))
     else
         echo "  FAILED: $rel ($(tr '\n' ' ' <"$sox_err"))" >&2

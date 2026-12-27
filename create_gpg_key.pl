@@ -53,13 +53,40 @@ unless (system('which gpg > /dev/null 2>&1') == 0) {
     die "Error: gpg is not installed. Please install it with: sudo apt-get install gnupg\n";
 }
 
-sub effective_home {
-    if ($< == 0 && $ENV{SUDO_USER}) {
-        my @pw = getpwnam($ENV{SUDO_USER});
-        return $pw[7] if @pw;
+sub drop_to_sudo_user {
+    return unless defined $ENV{SUDO_USER} && $ENV{SUDO_USER} ne '' && $ENV{SUDO_USER} ne 'root';
+    return unless $< == 0 || $> == 0;
+
+    my $user = $ENV{SUDO_USER};
+    my @pw = getpwnam($user) or die "Error: Unable to resolve SUDO_USER '$user'\n";
+    my ($uid, $gid, $home) = @pw[2, 3, 7];
+
+    my %gids = ($gid => 1);
+    setgrent();
+    while (my @gr = getgrent()) {
+        $gids{$gr[2]} = 1 if grep { $_ eq $user } split(' ', $gr[3]);
     }
+    endgrent();
+
+    $) = join(' ', $gid, keys %gids);
+    $( = $gid;
+    $> = $uid;
+    $< = $uid;
+    unless ($< == $uid && $> == $uid) {
+        die "Error: Failed to switch to $user for GnuPG setup\n";
+    }
+
+    $ENV{HOME} = $home;
+    $ENV{USER} = $user;
+    $ENV{LOGNAME} = $user;
+    $ENV{GNUPGHOME} = "$home/.gnupg";
+}
+
+sub effective_home {
     return $ENV{HOME} || (getpwuid($<))[7];
 }
+
+drop_to_sudo_user();
 
 if ($< == 0 && !$ENV{SUDO_USER}) {
     warn "Warning: running as root without sudo; GPG key will be created in /root/.gnupg\n";
@@ -115,6 +142,16 @@ unless (length($passphrase) >= 8) {
     die "Error: Passphrase must be at least 8 characters long\n";
 }
 
+# Ensure .gnupg directory exists with proper permissions before writing the passphrase file
+my $gnupg_dir = $effective_home . '/.gnupg';
+if (-e $gnupg_dir && !-w $gnupg_dir) {
+    die "Error: Cannot write to $gnupg_dir.\nIf an earlier sudo run left a root-owned directory, repair it with:\n  sudo chown -R \$USER:\$USER $gnupg_dir && chmod 700 $gnupg_dir\n";
+}
+unless (-d $gnupg_dir) {
+    mkdir $gnupg_dir or die "Error: Cannot create .gnupg directory: $!\n";
+}
+chmod 0700, $gnupg_dir;
+
 # Create temporary batch file for gpg (UNLINK=>0: we unlink after gpg, secure perms)
 my ($fh, $batch_file) = tempfile('gpg_batch_XXXXXX', SUFFIX => '.txt', TMPDIR => 1, UNLINK => 0);
 
@@ -150,13 +187,6 @@ EOF
 
 close $fh;
 chmod 0600, $batch_file;
-
-# Ensure .gnupg directory exists with proper permissions
-my $gnupg_dir = $effective_home . '/.gnupg';
-unless (-d $gnupg_dir) {
-    mkdir $gnupg_dir or die "Error: Cannot create .gnupg directory: $!\n";
-}
-chmod 0700, $gnupg_dir;
 
 # Generate the key
 print "\nGenerating GPG key (this may take a few minutes)...\n";

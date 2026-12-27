@@ -48,13 +48,39 @@ unless (-t STDIN) {
 
 print "${GREEN}=== SSH Configuration Tool ===${NC}\n\n";
 
-sub effective_home {
-    if ($< == 0 && $ENV{SUDO_USER}) {
-        my @pw = getpwnam($ENV{SUDO_USER});
-        return $pw[7] if @pw;
+sub drop_to_sudo_user {
+    return unless defined $ENV{SUDO_USER} && $ENV{SUDO_USER} ne '' && $ENV{SUDO_USER} ne 'root';
+    return unless $< == 0 || $> == 0;
+
+    my $user = $ENV{SUDO_USER};
+    my @pw = getpwnam($user) or die "${RED}Error: Unable to resolve SUDO_USER '$user'${NC}\n";
+    my ($uid, $gid, $home) = @pw[2, 3, 7];
+
+    my %gids = ($gid => 1);
+    setgrent();
+    while (my @gr = getgrent()) {
+        $gids{$gr[2]} = 1 if grep { $_ eq $user } split(' ', $gr[3]);
     }
+    endgrent();
+
+    $) = join(' ', $gid, keys %gids);
+    $( = $gid;
+    $> = $uid;
+    $< = $uid;
+    unless ($< == $uid && $> == $uid) {
+        die "${RED}Error: Failed to switch to $user for SSH configuration${NC}\n";
+    }
+
+    $ENV{HOME} = $home;
+    $ENV{USER} = $user;
+    $ENV{LOGNAME} = $user;
+}
+
+sub effective_home {
     return $ENV{HOME} || (getpwuid($<))[7];
 }
+
+drop_to_sudo_user();
 
 if ($< == 0 && !$ENV{SUDO_USER}) {
     print "${YELLOW}Warning: running as root without sudo; configuring /root/.ssh${NC}\n\n";
@@ -64,6 +90,13 @@ if ($< == 0 && !$ENV{SUDO_USER}) {
 my $home = effective_home();
 my $ssh_dir = File::Spec->catdir($home, '.ssh');
 my $config_file = File::Spec->catfile($ssh_dir, 'config');
+
+if (-e $ssh_dir && !-w $ssh_dir) {
+    die "${RED}Error: Cannot write to $ssh_dir.${NC}\nIf an earlier sudo run left root-owned files, repair them with:\n  sudo chown -R \$USER:\$USER $ssh_dir\n";
+}
+if (-e $config_file && !-r $config_file) {
+    die "${RED}Error: Cannot read $config_file.${NC}\nIf an earlier sudo run left a root-owned config, repair it with:\n  sudo chown \$USER:\$USER $config_file && chmod 600 $config_file\n";
+}
 
 # Ensure .ssh directory exists
 unless (-d $ssh_dir) {

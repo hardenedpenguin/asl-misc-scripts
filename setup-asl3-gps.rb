@@ -289,6 +289,93 @@ def require_asl3!
   abort 'ERROR: asterisk not found (expected /usr/sbin/asterisk).' if asterisk_binary.nil?
 end
 
+def strip_asterisk_inline_comment(text)
+  quoted = false
+  text.chars.each_with_index do |ch, idx|
+    quoted = !quoted if ch == '"'
+    return text[0...idx].rstrip if ch == ';' && !quoted
+  end
+  text
+end
+
+def asterisk_include_paths(spec, conf_dir)
+  spec = spec.strip
+  spec = Regexp.last_match(1) if spec =~ /\A"(.*)"\z/
+  spec = File.expand_path(spec, conf_dir) unless spec.start_with?('/')
+  matches = Dir.glob(spec).sort
+  matches.empty? ? [spec] : matches
+end
+
+def asterisk_moddir_from_cli
+  bin = asterisk_binary
+  return nil if bin.nil?
+
+  output = `#{bin} -rx 'core show settings' 2>/dev/null`
+  return Regexp.last_match(1) if output =~ /Module directory:\s+(\S+)/i
+
+  nil
+end
+
+def asterisk_moddir(conf = '/etc/asterisk/asterisk.conf', seen = {})
+  conf = File.expand_path(conf)
+  return nil unless File.file?(conf)
+  return nil if seen[conf]
+
+  seen[conf] = true
+  moddir = nil
+  conf_dir = File.dirname(conf)
+
+  File.foreach(conf) do |line|
+    stripped = strip_asterisk_inline_comment(line).strip
+    next if stripped.empty?
+
+    if stripped =~ /\A#(try)?include\s+(.+)\z/i
+      optional = !Regexp.last_match(1).nil?
+      asterisk_include_paths(Regexp.last_match(2), conf_dir).each do |include_path|
+        next if optional && !File.file?(include_path) && Dir.glob(include_path).empty?
+        included = asterisk_moddir(include_path, seen)
+        moddir = included if included
+      end
+      next
+    end
+
+    next if stripped.start_with?('#')
+    moddir = Regexp.last_match(1) if stripped =~ /\Aastmoddir\s*=>?\s*(\S+)/
+  end
+  moddir
+end
+
+def app_gps_fallback_paths
+  Dir.glob('/usr/lib/*/asterisk/modules/app_gps.so') +
+    %w[
+      /usr/lib/asterisk/modules/app_gps.so
+      /usr/lib64/asterisk/modules/app_gps.so
+      /usr/local/lib/asterisk/modules/app_gps.so
+    ]
+end
+
+def module_supports_native_gpsd?(path)
+  File.file?(path) && File.binread(path).include?('gpsd_host')
+end
+
+def native_gpsd_supported?
+  moddir = asterisk_moddir_from_cli || asterisk_moddir
+  if moddir
+    return module_supports_native_gpsd?(File.join(moddir, 'app_gps.so'))
+  end
+
+  app_gps_fallback_paths.uniq.any? { |path| module_supports_native_gpsd?(path) }
+end
+
+def require_native_gpsd!
+  return if native_gpsd_supported?
+
+  abort <<~MSG.strip
+    ERROR: This node's app_gps does not support native gpsd (gpsd_host).
+    Upgrade asl3-asterisk to 3.11.0 or newer, then re-run mobile setup.
+  MSG
+end
+
 def package_installed?(pkg)
   `dpkg-query -W -f='${Status}' #{pkg} 2>/dev/null`.include?('install ok installed')
 end
@@ -547,6 +634,7 @@ mode_key = ask_choice(
   default: 'fixed'
 )
 mobile = mode_key == 'mobile'
+require_native_gpsd! if mobile
 preset = PRESETS.fetch(mode_key)
 
 puts
