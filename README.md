@@ -26,6 +26,7 @@ Run directly from GitHub with curl. Copy the line for the script you need.
 | `cleanup_old_logs.rb` | yes† | — | no | †sudo for protected logs |
 | `fasterAsteriskSounds.sh` | yes | yes | no | Speed up stock prompts into custom sounds dir |
 | `write_node_callsigns.sh` | yes | yes | no | Speak callsigns instead of node numbers |
+| `monitor-asl3-keyed.rb` | yes | yes | no | Disconnect links keyed longer than 3 minutes; blacklist repeat offenders |
 
 **Do not** run the Perl user tools (`setup_gitconfig`, `configure_ssh`, `create_gpg_key`, `setup_ssh_key`) as bare `root` — use your normal account, or `sudo -u $USER` so files land in your home directory.
 
@@ -247,3 +248,56 @@ curl -sSL https://raw.githubusercontent.com/hardenedpenguin/asl-misc-scripts/ref
 ```
 
 Useful flags: `-j N` (parallel sox jobs), `-i` (append “node” + number after callsign), `-r` (force regenerate), `-v` (verbose), `-d PATH` / `-s PATH` (custom dest / astdb dir).
+
+### monitor-asl3-keyed.rb
+
+```sh
+curl -sSL https://raw.githubusercontent.com/hardenedpenguin/asl-misc-scripts/refs/heads/main/monitor-asl3-keyed.rb | sudo ruby
+```
+
+Watches local ASL3 nodes and disconnects an adjacent linked node that stays keyed for more than **3 minutes** (default). Uses `rpt show variables` / `RPT_ALINKS` to see which neighbor is keyed (`…K`), then drops that link with `rpt cmd <node> ilink 1 <remote>` (`ilink 11` for a permanent link). Local RF key-ups are logged only; the node timeout timer still handles a stuck local mic.
+
+Each timeout disconnect is recorded. If the same remote is dropped **more than three times in 24 hours**, it is blacklisted on that host and disconnected whenever it reconnects. The listing stays until the remote reports they have control of their node and a local operator clears it. Use `--list` to review the history and `--unblacklist NODE` after that report.
+
+Requires **root** and a running Asterisk/app_rpt. Continuous mode polls every **4 minutes**. Use `--once` from cron on the same cadence, `--dry-run` to preview, `--timeout` to change the limit, `--interval` to change the poll time, `--node` to watch selected local nodes, and `--exclude` to protect a remote node.
+
+Preview first:
+
+```sh
+curl -sSL https://raw.githubusercontent.com/hardenedpenguin/asl-misc-scripts/refs/heads/main/monitor-asl3-keyed.rb -o monitor-asl3-keyed.rb
+sudo ruby monitor-asl3-keyed.rb --dry-run --once
+```
+
+Install as a service:
+
+```sh
+sudo ruby monitor-asl3-keyed.rb --install
+```
+
+Or run it from root cron every 4 minutes. Put the script on disk first, then add one crontab line. `--once` keeps keyed timers and the blacklist in `/var/lib/monitor-asl3-keyed/state.json` between runs. Use cron or the systemd service, not both.
+
+```sh
+curl -sSL https://raw.githubusercontent.com/hardenedpenguin/asl-misc-scripts/refs/heads/main/monitor-asl3-keyed.rb -o /tmp/monitor-asl3-keyed.rb
+sudo install -m 755 /tmp/monitor-asl3-keyed.rb /usr/local/sbin/monitor-asl3-keyed.rb
+sudo ruby /usr/local/sbin/monitor-asl3-keyed.rb --dry-run --once
+sudo crontab -e
+```
+
+Single-node host, such as crazytrain with local node `546050`:
+
+```cron
+*/4 * * * * /usr/bin/ruby /usr/local/sbin/monitor-asl3-keyed.rb --once --node 546050 >> /var/log/monitor-asl3-keyed.log 2>&1
+```
+
+Hub host, such as crazyman with local nodes `546051`, `546055`, and `546056`. Repeat `--node` for each local node, or omit `--node` to watch every node `rpt localnodes` reports:
+
+```cron
+*/4 * * * * /usr/bin/ruby /usr/local/sbin/monitor-asl3-keyed.rb --once --node 546051 --node 546055 --node 546056 >> /var/log/monitor-asl3-keyed.log 2>&1
+```
+
+Review or clear a blacklist:
+
+```sh
+sudo ruby monitor-asl3-keyed.rb --list
+sudo ruby monitor-asl3-keyed.rb --unblacklist 546055
+```
